@@ -174,10 +174,42 @@ Arguments
 | `--expose-header`                    | No                         | Headers added to `Access-Control-Expose-Headers`. Can be used multiple times. Defaults to `mcp-session-id`. | --expose-header Custom-Header              |
 | `--initialization-timeout SECONDS`   | No                         | Deadline for each stdio server initialization; default is unlimited. Cleanup may take additional time. | --initialization-timeout 30                 |
 | `--stateless`                        | No                         | Enable stateless mode for streamable http transports. Default is False                        | --no-stateless                              |
+| `--json-response`                    | No                         | Return one buffered JSON body from the streamable HTTP endpoint instead of an SSE stream. Default is True. | --no-json-response                          |
 | `--named-server NAME COMMAND_STRING` | No                         | Defines a named stdio server.                                                                 | --named-server fetch 'uvx mcp-server-fetch' |
 | `--named-server-config FILE_PATH`    | No                         | Path to a JSON file defining named stdio servers.                                             | --named-server-config /path/to/servers.json |
 | `--sse-port` (deprecated)            | No                         | Alias for `--port`; overridden when `--port` is supplied.                                    | —                                           |
 | `--sse-host` (deprecated)            | No                         | Alias for `--host`; overridden when `--host` is supplied.                                    | —                                           |
+
+### Stateful StreamableHTTP session limits
+
+By default, `mcp-proxy` uses the installed MCP SDK's session idle timeout and
+maximum session count without overriding them. Operators may configure both
+limits for stateful HTTP sessions:
+
+```bash
+mcp-proxy --port 8080 --session-idle-timeout 600 --max-sessions 100 uvx mcp-server-fetch
+```
+
+`--session-idle-timeout` accepts positive seconds or `0`/`none` to disable
+idle reaping. `--max-sessions` accepts a positive integer or `none` for no
+limit. Disabling limits can allow abandoned sessions to accumulate. Neither
+setting affects stateless HTTP, and an explicit limit there produces a warning.
+These flags require an MCP SDK version supporting the corresponding manager
+arguments (MCP SDK 1.30.0 or newer).
+
+When using `--named-server-config`, optional **global** settings apply to
+all named server HTTP routes. Add an `mcpProxy` section alongside `mcpServers`:
+
+```json
+{
+  "mcpProxy": {"session_idle_timeout": 600, "max_sessions": 100},
+  "mcpServers": {"example": {"command": "uvx", "args": ["mcp-server-fetch"]}}
+}
+```
+
+For these JSON keys, `null` disables a limit; omitting the key preserves the
+SDK default. Explicit CLI flags override the configuration values. These
+settings govern the proxy's HTTP sessions, not the stdio subprocesses.
 
 ### 2.2 Example usage
 
@@ -207,6 +239,24 @@ mcp-proxy --port=8080 --named-server-config ./servers.json
 # Start the MCP server with CORS enabled and custom exposed headers
 mcp-proxy --port=8080 --allow-origin='*' --expose-header Custom-Header uvx mcp-server-fetch
 ```
+
+### 2.3 Elicitation forwarding
+
+With `--no-json-response`, the proxy forwards an `elicitation/create` from a proxied
+server out to the connected client, so a server can ask for human approval before it
+acts. It is tied to that flag rather than to one of its own: with the default buffered
+JSON body there is no open stream for a request made during a tool call, so advertising
+elicitation to the proxied server would turn its non-interactive fallback into a hang.
+
+An elicitation arrives as a fresh request on the proxied server's own session and
+carries no reference to the tool call that triggered it, so the proxy routes one only
+while exactly one tool call is in flight on that server. With none, or with several, it
+returns an error rather than guessing which caller to ask. The error is deliberate: a
+decline means a human said no, and reporting a transport gap that way would let a tool
+that could not ask look exactly like one that was refused.
+
+`MCP_PROXY_ELICITATION_TIMEOUT` bounds the wait for an answer, in seconds, and defaults
+to 300. A client that never answers fails the tool call instead of pinning it open.
 
 ## Named Servers
 
@@ -446,7 +496,8 @@ usage: mcp-proxy [-h] [--version] [-H KEY VALUE]
                  [--log-level LEVEL] [--debug | --no-debug]
                  [--named-server NAME COMMAND_STRING]
                  [--named-server-config FILE_PATH] [--port PORT] [--host HOST]
-                 [--stateless | --no-stateless] [--sse-port SSE_PORT]
+                 [--stateless | --no-stateless]
+                 [--json-response | --no-json-response] [--sse-port SSE_PORT]
                  [--sse-host SSE_HOST]
                  [--allow-origin ALLOW_ORIGIN [ALLOW_ORIGIN ...]]
                  [--allowed-host HOST]
@@ -500,6 +551,11 @@ SSE server options:
                         A timeout fails proxy startup and does not limit tool calls. Cleanup may take additional time.
   --stateless, --no-stateless
                         Enable stateless mode for streamable http transports. Default is False
+  --json-response, --no-json-response
+                        Return a single buffered JSON body from the streamable HTTP endpoint instead of an SSE stream.
+                        Default is True. Use --no-json-response to keep the response stream open, which is what lets a
+                        proxied server send progress notifications, or ask the connected client for an elicitation,
+                        during a tool call.
   --sse-port SSE_PORT   (deprecated) Same as --port
   --sse-host SSE_HOST   (deprecated) Same as --host
   --allow-origin ALLOW_ORIGIN [ALLOW_ORIGIN ...]

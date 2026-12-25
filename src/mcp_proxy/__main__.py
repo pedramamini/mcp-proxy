@@ -8,6 +8,7 @@ Two ways to run the application:
 
 import argparse
 import asyncio
+import contextlib
 import json
 import logging
 import math
@@ -16,13 +17,19 @@ import shlex
 import signal
 import sys
 import typing as t
+from decimal import Decimal, InvalidOperation
 from importlib.metadata import version
 
+import httpx
 from httpx import Auth, BasicAuth, DigestAuth
 from httpx_auth import OAuth2ClientCredentials
 from mcp.client.stdio import StdioServerParameters
 
-from .config_loader import is_valid_named_server_name, load_named_server_configs_from_file
+from .config_loader import (
+    is_valid_named_server_name,
+    load_named_server_configs_from_file,
+    load_proxy_options_from_file,
+)
 from .mcp_server import DEFAULT_EXPOSE_HEADERS, MCPServerSettings, run_mcp_server
 from .sse_client import run_sse_client
 from .streamablehttp_client import run_streamablehttp_client
@@ -66,6 +73,43 @@ def _valid_port(value: str) -> int:
         msg = f"port must be between 0 and {_MAX_TCP_PORT}"
         raise argparse.ArgumentTypeError(msg)
     return port
+
+
+def _parse_idle_timeout(value: str) -> float | None:
+    """Parse finite positive seconds; accept only genuine numeric zero or none to disable."""
+    normalized = value.strip().lower()
+    if normalized == "none":
+        return None
+    try:
+        timeout = float(normalized)
+    except ValueError as exc:
+        raise argparse.ArgumentTypeError("Expected positive seconds or 'none'") from exc
+    if not math.isfinite(timeout):
+        raise argparse.ArgumentTypeError("Idle timeout must be finite and positive, or 'none'")
+    if timeout == 0:
+        # float('1e-10000') underflows to zero, but must not disable cleanup.
+        try:
+            if Decimal(normalized) == 0:
+                return None
+        except InvalidOperation as exc:
+            raise argparse.ArgumentTypeError("Invalid idle timeout") from exc
+        raise argparse.ArgumentTypeError("Idle timeout underflows floating-point precision")
+    if timeout < 0:
+        raise argparse.ArgumentTypeError("Idle timeout must be finite and positive, or 'none'")
+    return timeout
+
+
+def _parse_max_sessions(value: str) -> int | None:
+    """Parse a positive maximum or 'none' for no cap."""
+    if value.strip().lower() == "none":
+        return None
+    try:
+        maximum = int(value)
+    except ValueError as exc:
+        raise argparse.ArgumentTypeError("Expected a positive integer or 'none'") from exc
+    if maximum <= 0:
+        raise argparse.ArgumentTypeError("Maximum sessions must be positive or 'none'")
+    return maximum
 
 
 def _setup_argument_parser() -> argparse.ArgumentParser:
@@ -301,6 +345,31 @@ def _add_arguments_to_parser(parser: argparse.ArgumentParser) -> None:
         default=False,
     )
     mcp_server_group.add_argument(
+        "--session-idle-timeout",
+        type=_parse_idle_timeout,
+        default=argparse.SUPPRESS,
+        metavar="SECONDS|none",
+        help="Stateful HTTP session idle timeout; 0/none disables reaping (default: SDK default).",
+    )
+    mcp_server_group.add_argument(
+        "--max-sessions",
+        type=_parse_max_sessions,
+        default=argparse.SUPPRESS,
+        metavar="COUNT|none",
+        help="Maximum stateful HTTP sessions; none disables the cap (default: SDK default).",
+    )
+    mcp_server_group.add_argument(
+        "--json-response",
+        action=argparse.BooleanOptionalAction,
+        help=(
+            "Return a single buffered JSON body from the streamable HTTP endpoint instead "
+            "of an SSE stream. Default is True. Use --no-json-response to keep the response "
+            "stream open, which is what lets a proxied server send progress notifications, "
+            "or ask the connected client for an elicitation, during a tool call."
+        ),
+        default=True,
+    )
+    mcp_server_group.add_argument(
         "--sse-port",
         type=_valid_port,
         default=None,
@@ -393,39 +462,43 @@ def _handle_sse_client_mode(
     password = args_parsed.password
     digest = args_parsed.digest
 
-    auth: Auth | None = None
-    if client_id and client_secret and token_url:
-        auth = OAuth2ClientCredentials(
-            client_id=client_id,
-            client_secret=client_secret,
-            token_url=token_url,
-        )
-    elif client_id is not None or client_secret is not None or token_url is not None:
-        logger.error(
-            "OAuth2 client credentials require all of --client-id, --client-secret, "
-            "and --token-url",
-        )
-        sys.exit(1)
-    elif username and password:
-        auth = DigestAuth(username, password) if digest else BasicAuth(username, password)
-    elif username is not None or password is not None or digest:
-        logger.error("Both --username and --password are required")
-        sys.exit(1)
-    else:
-        auth = None
+    with contextlib.ExitStack() as stack:
+        auth: Auth | None = None
+        if client_id and client_secret and token_url:
+            # httpx-auth requests the token with its own client, so give it the
+            # SSL verification setting of the MCP connection.
+            token_client = (
+                stack.enter_context(httpx.Client(verify=verify_ssl))
+                if verify_ssl is not None
+                else None
+            )
+            auth = OAuth2ClientCredentials(
+                client_id=client_id,
+                client_secret=client_secret,
+                token_url=token_url,
+                client=token_client,
+            )
+        elif client_id is not None or client_secret is not None or token_url is not None:
+            logger.error(
+                "OAuth2 client credentials require all of --client-id, --client-secret, "
+                "and --token-url",
+            )
+            sys.exit(1)
+        elif username and password:
+            auth = DigestAuth(username, password) if digest else BasicAuth(username, password)
+        elif username is not None or password is not None or digest:
+            logger.error("Both --username and --password are required")
+            sys.exit(1)
+        else:
+            auth = None
 
-    if args_parsed.transport == "streamablehttp":
-        asyncio.run(
-            run_streamablehttp_client(
-                args_parsed.command_or_url,
-                headers=headers,
-                auth=auth,
-                verify_ssl=verify_ssl,
-            ),
+        run_client = (
+            run_streamablehttp_client
+            if args_parsed.transport == "streamablehttp"
+            else run_sse_client
         )
-    else:
         asyncio.run(
-            run_sse_client(
+            run_client(
                 args_parsed.command_or_url,
                 headers=headers,
                 auth=auth,
@@ -556,10 +629,35 @@ def _create_mcp_settings(args_parsed: argparse.Namespace) -> MCPServerSettings:
         auth_bearer_token = os.getenv("MCP_PROXY_AUTH_TOKEN")
     bind_host = args_parsed.host if args_parsed.host is not None else args_parsed.sse_host
     port = args_parsed.port if args_parsed.port is not None else args_parsed.sse_port
+    idle_timeout: float | None | t.Literal["sdk"] = getattr(
+        args_parsed, "session_idle_timeout", "sdk"
+    )
+    max_sessions: int | None | t.Literal["sdk"] = getattr(args_parsed, "max_sessions", "sdk")
+    if args_parsed.named_server_config:
+        options = load_proxy_options_from_file(args_parsed.named_server_config)
+        for key, raw in options.items():
+            if isinstance(raw, bool):
+                message = f"Invalid mcpProxy.{key}: boolean values are not limits"
+                raise TypeError(message)
+            try:
+                if key == "session_idle_timeout":
+                    parsed_timeout = None if raw is None else _parse_idle_timeout(str(raw))
+                    if idle_timeout == "sdk":
+                        idle_timeout = parsed_timeout
+                elif key == "max_sessions":
+                    parsed_count = None if raw is None else _parse_max_sessions(str(raw))
+                    if max_sessions == "sdk":
+                        max_sessions = parsed_count
+            except argparse.ArgumentTypeError as exc:
+                message = f"Invalid mcpProxy.{key}: {exc}"
+                raise ValueError(message) from exc
     return MCPServerSettings(
+        session_idle_timeout=idle_timeout,
+        max_sessions=max_sessions,
         bind_host=bind_host if bind_host is not None else "127.0.0.1",
         port=port if port is not None else 0,
         stateless=args_parsed.stateless,
+        json_response=args_parsed.json_response,
         initialization_timeout=args_parsed.initialization_timeout,
         allow_origins=args_parsed.allow_origin if len(args_parsed.allow_origin) > 0 else None,
         allowed_hosts=args_parsed.allowed_host,
@@ -636,7 +734,10 @@ def main() -> None:
         sys.exit(1)
 
     # Create MCP server settings and run the server
-    mcp_settings = _create_mcp_settings(args_parsed)
+    try:
+        mcp_settings = _create_mcp_settings(args_parsed)
+    except (ValueError, TypeError, OSError, json.JSONDecodeError) as exc:
+        parser.error(str(exc))
     try:
         asyncio.run(
             run_mcp_server(

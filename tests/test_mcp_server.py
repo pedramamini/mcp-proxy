@@ -42,6 +42,7 @@ from mcp_proxy.mcp_server import (
     create_single_instance_routes,
     run_mcp_server,
 )
+from mcp_proxy.proxy_server import ElicitationRouter
 
 _LOGGING_STDIO_SERVER = """
 import asyncio
@@ -121,6 +122,39 @@ async def call_tool(name, arguments):
     writer.close()
     await writer.wait_closed()
     await asyncio.Event().wait()
+
+async def main():
+    async with stdio_server() as (read_stream, write_stream):
+        await server.run(read_stream, write_stream, server.create_initialization_options())
+
+asyncio.run(main())
+"""
+
+_BUSY_STDIO_SERVER = """
+import asyncio
+import os
+import pathlib
+import sys
+import time
+
+from mcp.server import Server
+from mcp.server.stdio import stdio_server
+from mcp.types import TextContent, Tool
+
+pid_file = pathlib.Path(sys.argv[1])
+call_entered = pathlib.Path(sys.argv[2])
+pid_file.write_text(str(os.getpid()))
+server = Server("busy-test")
+
+@server.list_tools()
+async def list_tools():
+    return [Tool(name="hang", description="Block the event loop", inputSchema={"type": "object"})]
+
+@server.call_tool()
+async def call_tool(name, arguments):
+    call_entered.touch()
+    time.sleep(600)
+    return [TextContent(type="text", text="finished")]
 
 async def main():
     async with stdio_server() as (read_stream, write_stream):
@@ -326,6 +360,16 @@ async def _wait_for_pid_reaped(pid_file: Path) -> None:
         await asyncio.sleep(0.02)
     message = f"child PID {pid} was not reaped"
     raise AssertionError(message)
+
+
+async def _kill_reaped_child(pid_file: Path) -> None:
+    """Kill the child recorded in ``pid_file`` and wait for the PID to disappear."""
+    if not await asyncio.to_thread(pid_file.exists):
+        return
+    pid = int(await asyncio.to_thread(pid_file.read_text))
+    with contextlib.suppress(ProcessLookupError):
+        os.kill(pid, signal.SIGKILL)
+    await _wait_for_pid_reaped(pid_file)
 
 
 def _issue198_stdio_server_script(  # noqa: PLR0913
@@ -1102,10 +1146,13 @@ async def test_run_mcp_server_with_default_server(
 
         # Verify calls
         mock_stdio_client.assert_called_once_with(mock_stdio_params)
-        mock_create_proxy.assert_called_once_with(mock_session)
+        mock_create_proxy.assert_called_once_with(mock_session, elicitation_router=None)
         mock_create_routes.assert_called_once_with(
             mock_proxy,
             stateless_instance=mock_settings.stateless,
+            json_response=mock_settings.json_response,
+            session_idle_timeout=mock_settings.session_idle_timeout,
+            max_sessions=mock_settings.max_sessions,
         )
         mock_logger.info.assert_any_call(
             "Setting up default server: %s %s",
@@ -1352,7 +1399,52 @@ async def test_run_mcp_server_stateless_mode(
         mock_create_routes.assert_called_once_with(
             mock_proxy,
             stateless_instance=True,
+            json_response=stateless_settings.json_response,
+            session_idle_timeout=stateless_settings.session_idle_timeout,
+            max_sessions=stateless_settings.max_sessions,
         )
+
+
+async def test_run_mcp_server_wires_elicitation_when_the_stream_stays_open(
+    mock_stdio_params: StdioServerParameters,
+) -> None:
+    """--no-json-response is what makes a mid-tool-call request deliverable.
+
+    With the buffered JSON body there is no open stream to carry one, so the proxy
+    must not advertise elicitation to the proxied server; see the default-server test
+    above, which asserts the None.
+    """
+    streaming_settings = MCPServerSettings(
+        bind_host="127.0.0.1",
+        port=8080,
+        stateless=False,
+        json_response=False,
+    )
+
+    with (
+        patch("mcp_proxy.mcp_server.stdio_client") as mock_stdio_client,
+        patch("mcp_proxy.mcp_server.ClientSession") as mock_client_session,
+        patch("mcp_proxy.mcp_server.create_proxy_server") as mock_create_proxy,
+        patch("mcp_proxy.mcp_server.create_single_instance_routes") as mock_create_routes,
+        patch("uvicorn.Server") as mock_uvicorn_server,
+    ):
+        mock_stdio_context, mock_session_context, _, mock_http_manager, mock_routes = (
+            setup_async_context_mocks()
+        )
+        mock_stdio_client.return_value = mock_stdio_context
+        mock_client_session.return_value = mock_session_context
+
+        mock_proxy = AsyncMock()
+        mock_create_proxy.return_value = mock_proxy
+        mock_create_routes.return_value = (mock_routes, mock_http_manager)
+        mock_uvicorn_server.return_value = AsyncMock()
+
+        await run_mcp_server(streaming_settings, mock_stdio_params, {})
+
+        router = mock_create_proxy.call_args.kwargs["elicitation_router"]
+        assert isinstance(router, ElicitationRouter)
+        # The same router has to reach both ends, or nothing records what is in flight.
+        assert mock_client_session.call_args.kwargs["elicitation_callback"] is router
 
 
 async def test_run_mcp_server_uvicorn_config(
@@ -2573,6 +2665,85 @@ async def test_sigterm_bounds_shutdown_with_pending_streamable_call(tmp_path: Pa
         assert b"timeout graceful shutdown exceeded" in output.lower()
 
 
+@pytest.mark.skipif(
+    sys.platform == "win32", reason="SIGTERM and PID checks are unavailable on Windows"
+)
+async def test_sigterm_reaps_busy_stdio_child(tmp_path: Path) -> None:
+    """SIGTERM lets the transport stack terminate a child that ignores stdin EOF."""
+    pid_file = tmp_path / "child-pid"
+    call_entered = tmp_path / "child-call-entered"
+    child_script = tmp_path / "busy_child.py"
+    child_script.write_text(_BUSY_STDIO_SERVER)
+    process = await _start_named_stdio_proxy(
+        [
+            (
+                "busy",
+                shlex.join(
+                    [sys.executable, str(child_script), str(pid_file), str(call_entered)],
+                ),
+            ),
+        ],
+        initialization_timeout=10,
+    )
+    call_task: asyncio.Task[t.Any] | None = None
+    drain_task: asyncio.Task[None] | None = None
+    assert process.stdout is not None
+    output_lines: list[str] = []
+
+    async def drain_output() -> None:
+        assert process.stdout is not None
+        while line := await process.stdout.readline():
+            output_lines.append(line.decode(errors="replace"))
+
+    try:
+        base_url, startup_output = await _wait_for_proxy_url(process)
+        output_lines.append(startup_output)
+        drain_task = asyncio.create_task(drain_output())
+        await _wait_for_file(pid_file)
+        async with custom_httpx_client(timeout=httpx.Timeout(None)) as client:
+            headers = await _initialize_streamable_http(client, f"{base_url}/servers/busy/mcp")
+            call_task = asyncio.create_task(
+                client.post(
+                    f"{base_url}/servers/busy/mcp",
+                    json={
+                        "jsonrpc": "2.0",
+                        "id": 2,
+                        **types.CallToolRequest(
+                            params=types.CallToolRequestParams(name="hang", arguments={}),
+                        ).model_dump(by_alias=True, mode="json", exclude_none=True),
+                    },
+                    headers=headers,
+                ),
+            )
+            try:
+                await _wait_for_file(call_entered)
+                process.send_signal(signal.SIGTERM)
+                deadline = asyncio.get_running_loop().time() + 12
+                while process.returncode is None:
+                    if asyncio.get_running_loop().time() >= deadline:
+                        message = "proxy did not exit after SIGTERM\n" + "".join(output_lines)
+                        raise AssertionError(message)
+                    await asyncio.sleep(0.02)
+            finally:
+                call_task.cancel()
+                with contextlib.suppress(asyncio.CancelledError, Exception):
+                    await call_task
+        await _wait_for_pid_reaped(pid_file)
+    finally:
+        if drain_task is not None:
+            drain_task.cancel()
+            with contextlib.suppress(asyncio.CancelledError, Exception):
+                await drain_task
+        await _kill_reaped_child(pid_file)
+        if process.returncode is None:
+            with contextlib.suppress(ProcessLookupError):
+                process.kill()
+            await process.wait()
+
+    assert process.returncode == 128 + signal.SIGTERM, "".join(output_lines)
+    _assert_pid_reaped(pid_file)
+
+
 @pytest.mark.parametrize("named", [False, True])
 async def test_stdio_initialization_timeout_reaps_child(  # noqa: PLR0915
     tmp_path: Path, *, named: bool
@@ -2867,3 +3038,92 @@ async def test_cli_bearer_auth_covers_sse_and_streamable_http_without_forwarding
         await _stop_stdio_proxy(process)
 
     assert calls_file.read_text().splitlines() == ["streamable café ☕", "sse naïve résumé"]
+
+
+@pytest.mark.parametrize("json_response", [True, False])
+def test_create_single_instance_routes_honours_json_response(
+    json_response: bool,
+) -> None:
+    """The session manager is built with the requested response mode.
+
+    With json_response=True the POST returns one buffered body, so a proxied
+    server has no open stream on which to deliver progress notifications, or any
+    other server-initiated message, during a tool call.
+    """
+    mcp_server: Server[object, t.Any] = Server("TestServer")
+    _routes, http_manager = create_single_instance_routes(
+        mcp_server,
+        stateless_instance=False,
+        json_response=json_response,
+    )
+    assert http_manager.json_response is json_response
+
+
+def test_create_single_instance_routes_json_response_defaults_true() -> None:
+    """Omitting json_response preserves the previous hardcoded behaviour."""
+    mcp_server: Server[object, t.Any] = Server("TestServer")
+    _routes, http_manager = create_single_instance_routes(mcp_server, stateless_instance=False)
+    assert http_manager.json_response is True
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="Requires POSIX subprocess signals")
+@pytest.mark.parametrize("repeat_signal", [False, True])
+async def test_sigterm_during_named_startup_reaps_all_children(
+    tmp_path: Path, *, repeat_signal: bool
+) -> None:
+    """SIGTERM wakes an idle selector and cleans up ready and initializing children."""
+    servers: list[tuple[str, str]] = []
+    pid_files: list[Path] = []
+    for name, delay in (("ready", 0), ("starting", 600)):
+        directory = tmp_path / name
+        directory.mkdir()
+        script = directory / "server.py"
+        script.write_text(
+            _initialization_timeout_stdio_server_script(
+                directory, initialize_delay=delay, tool_call_delay=0
+            ),
+        )
+        servers.append((name, shlex.join([sys.executable, str(script)])))
+        pid_files.append(directory / "child-pid")
+    process = await _start_named_stdio_proxy(servers, initialization_timeout=30)
+    assert process.stdout is not None
+    output = asyncio.create_task(process.stdout.read())
+    try:
+        await _wait_for_file(tmp_path / "starting" / "initialize-received")
+        process.send_signal(signal.SIGTERM)
+        if repeat_signal:
+            await asyncio.sleep(0.05)
+            with contextlib.suppress(ProcessLookupError):
+                process.send_signal(signal.SIGTERM)
+        await asyncio.wait_for(process.wait(), timeout=12)
+        assert process.returncode == 128 + signal.SIGTERM
+        for pid_file in pid_files:
+            await _wait_for_pid_reaped(pid_file)
+    finally:
+        if process.returncode is None:
+            with contextlib.suppress(ProcessLookupError):
+                process.kill()
+        for pid_file in pid_files:
+            await _kill_reaped_child(pid_file)
+        output.cancel()
+        with contextlib.suppress(asyncio.CancelledError):
+            await output
+        await _stop_stdio_proxy(process)
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="Requires POSIX signal handlers")
+async def test_sigterm_during_startup_restores_previous_handler() -> None:
+    """Startup cancellation exits with 143 and restores the caller's signal handler."""
+    previous = signal.getsignal(signal.SIGTERM)
+
+    async def starting(*_args: object) -> None:
+        signal.raise_signal(signal.SIGTERM)
+        await anyio.sleep_forever()
+
+    with (
+        patch("mcp_proxy.mcp_server._serve_mcp_server", side_effect=starting),
+        pytest.raises(SystemExit) as exc,
+    ):
+        await run_mcp_server(MCPServerSettings(bind_host="127.0.0.1", port=0))
+    assert exc.value.code == 128 + signal.SIGTERM
+    assert signal.getsignal(signal.SIGTERM) is previous

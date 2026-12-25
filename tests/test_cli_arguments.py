@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import asyncio
+import contextlib
 import json
 import logging
 import sys
@@ -9,6 +11,7 @@ import typing as t
 from http import HTTPStatus
 from unittest.mock import Mock, patch
 
+import httpx
 import pytest
 from httpx import ASGITransport, AsyncClient, BasicAuth, DigestAuth
 from httpx_auth import OAuth2ClientCredentials
@@ -518,6 +521,69 @@ def test_client_auth_modes_dispatch_without_connecting(
         assert isinstance(captured["auth"], expected_auth)
 
 
+@pytest.mark.parametrize("verify_ssl", [None, True, False, "ca.pem"])
+@pytest.mark.parametrize("transport", ["sse", "streamablehttp"])
+@pytest.mark.parametrize("failure", [None, RuntimeError, asyncio.CancelledError])
+def test_oauth2_token_tls_and_client_lifetime(
+    parser: ArgumentParser,
+    verify_ssl: bool | str | None,
+    transport: str,
+    failure: type[BaseException] | None,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Token requests use the configured TLS policy and clients close on every exit."""
+    args = parser.parse_args(
+        [
+            "--transport",
+            transport,
+            "--client-id",
+            "client-id-value",
+            "--client-secret",
+            "client-secret-value",
+            "--token-url",
+            "https://tokens.example/oauth",
+            "https://example.com/mcp",
+        ],
+    )
+
+    def token_endpoint(request: httpx.Request) -> httpx.Response:
+        assert request.url == "https://tokens.example/oauth"
+        assert request.headers["Authorization"].startswith("Basic ")
+        assert request.content == b"grant_type=client_credentials"
+        return httpx.Response(200, json={"access_token": "proof-token", "expires_in": 3600})
+
+    token_client = httpx.Client(transport=httpx.MockTransport(token_endpoint))
+
+    async def connect(
+        _url: str,
+        *,
+        auth: t.Any = None,  # noqa: ANN401
+        **_kwargs: t.Any,  # noqa: ANN401
+    ) -> None:
+        assert isinstance(auth, OAuth2ClientCredentials)
+        assert auth.client is (token_client if verify_ssl is not None else None)
+        assert auth.request_new_token()[1] == "proof-token"
+        assert token_client.is_closed is (verify_ssl is None)
+        if failure is not None:
+            raise failure
+
+    monkeypatch.setattr(cli, "run_sse_client", connect)
+    monkeypatch.setattr(cli, "run_streamablehttp_client", connect)
+    try:
+        with (
+            patch("httpx.Client", return_value=token_client) as factory,
+            pytest.raises(failure) if failure is not None else contextlib.nullcontext(),
+        ):
+            _handle_sse_client_mode(args, logging.getLogger(__name__), verify_ssl=verify_ssl)
+        if verify_ssl is None:
+            factory.assert_called_once_with()
+        else:
+            factory.assert_called_once_with(verify=verify_ssl)
+        assert token_client.is_closed
+    finally:
+        token_client.close()
+
+
 @pytest.mark.parametrize(
     "invalid_name",
     ["", " ", ".", "..", "a/b", "{x:path}", "bad?q=1", "bad#frag", "bad name"],
@@ -651,3 +717,17 @@ def test_distinct_named_server_names_are_all_configured() -> None:
     assert set(params) == {"fetch", "other"}
     assert params["fetch"].args == ["-c", "pass"]
     assert params["other"].args == ["-c", "pass2"]
+
+
+def test_create_mcp_settings_json_response_defaults_true(parser: ArgumentParser) -> None:
+    """_create_mcp_settings keeps the buffered JSON response by default."""
+    args = parser.parse_args(["uvx", "mcp-server-fetch", "--port", "8080"])
+    settings = _create_mcp_settings(args)
+    assert settings.json_response is True
+
+
+def test_create_mcp_settings_no_json_response(parser: ArgumentParser) -> None:
+    """--no-json-response leaves the streamable HTTP response as an SSE stream."""
+    args = parser.parse_args(["uvx", "mcp-server-fetch", "--port", "8080", "--no-json-response"])
+    settings = _create_mcp_settings(args)
+    assert settings.json_response is False
